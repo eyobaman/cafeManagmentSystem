@@ -1,0 +1,419 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// =========================
+// ENUMS
+// =========================
+
+enum UserRole {
+  ADMIN
+  MANAGER
+  CASHIER
+  WAITER
+  KITCHEN
+}
+
+enum TableStatus {
+  AVAILABLE
+  OCCUPIED
+  RESERVED
+  CLEANING
+}
+
+enum OrderType {
+  DINE_IN
+  TAKEAWAY
+}
+
+enum OrderStatus {
+  PENDING
+  CONFIRMED
+  PREPARING
+  READY
+  SERVED
+  COMPLETED
+  CANCELLED
+}
+
+enum PaymentMethod {
+  CASH
+  CARD
+  TELEBIRR
+  BANK_TRANSFER
+}
+
+enum PaymentStatus {
+  PENDING
+  PAID
+  REFUNDED
+  FAILED
+}
+
+enum UnitType {
+  WEIGHT
+  VOLUME
+  COUNT
+}
+
+enum StockMovementType {
+  PURCHASE
+  SALE
+  WASTE
+  ADJUSTMENT
+  RETURN
+}
+
+// =========================
+// USERS
+// =========================
+
+model User {
+  id       Int      @id @default(autoincrement())
+  name     String
+  email    String   @unique
+  password String
+  role     UserRole @default(CASHIER)
+  isActive Boolean  @default(true)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  orders         Order[]
+  payments       Payment[]
+  stockMovements StockMovement[]
+}
+
+// =========================
+// CAFE TABLES
+// =========================
+
+model CafeTable {
+  id       Int         @id @default(autoincrement())
+  number   Int         @unique
+  capacity Int
+  status   TableStatus @default(AVAILABLE)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  orders Order[]
+}
+
+// =========================
+// MENU
+// =========================
+
+model Category {
+  id       Int     @id @default(autoincrement())
+  name     String  @unique
+  isActive Boolean @default(true)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  menuItems MenuItem[]
+}
+
+model MenuItem {
+  id          Int     @id @default(autoincrement())
+  name        String
+  description String?
+  price       Decimal @db.Decimal(10, 2)
+  isAvailable Boolean @default(true)
+
+  categoryId Int
+  category   Category @relation(fields: [categoryId], references: [id])
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  orderItems OrderItem[]
+  recipes    Recipe[]
+
+  @@index([categoryId])
+}
+
+// =========================
+// ORDERS
+// =========================
+
+model Order {
+  id          Int         @id @default(autoincrement())
+  orderNumber String      @unique
+  orderType   OrderType   @default(DINE_IN)
+  status      OrderStatus @default(PENDING)
+
+  customerName String?
+  notes        String?
+
+  subtotal Decimal @db.Decimal(10, 2)
+  discount Decimal @default(0) @db.Decimal(10, 2)
+  tax      Decimal @default(0) @db.Decimal(10, 2)
+  total    Decimal @db.Decimal(10, 2)
+
+  userId Int
+  user   User @relation(fields: [userId], references: [id])
+
+  tableId Int?
+  table   CafeTable? @relation(fields: [tableId], references: [id])
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  orderItems OrderItem[]
+  payments   Payment[]
+
+  @@index([userId])
+  @@index([tableId])
+  @@index([status])
+  @@index([createdAt])
+}
+
+// =========================
+// ORDER ITEMS
+// =========================
+
+model OrderItem {
+  id Int @id @default(autoincrement())
+
+  quantity  Decimal @db.Decimal(10, 2)
+  unitPrice Decimal @db.Decimal(10, 2)
+  subtotal  Decimal @db.Decimal(10, 2)
+
+  notes String?
+
+  orderId Int
+  order   Order @relation(fields: [orderId], references: [id], onDelete: Cascade)
+
+  menuItemId Int
+  menuItem   MenuItem @relation(fields: [menuItemId], references: [id])
+
+  @@index([orderId])
+  @@index([menuItemId])
+}
+
+// =========================
+// PAYMENTS
+// =========================
+
+model Payment {
+  id     Int           @id @default(autoincrement())
+  amount Decimal       @db.Decimal(10, 2)
+  method PaymentMethod
+  status PaymentStatus @default(PENDING)
+
+  transactionReference String?
+  paidAt               DateTime?
+
+  orderId Int
+  order   Order @relation(fields: [orderId], references: [id])
+
+  userId Int
+  user   User @relation(fields: [userId], references: [id])
+
+  createdAt DateTime @default(now())
+
+  @@index([orderId])
+  @@index([userId])
+  @@index([status])
+}
+
+// =========================
+// UNITS
+// =========================
+
+model Unit {
+  id     Int      @id @default(autoincrement())
+  name   String   @unique
+  symbol String   @unique
+  type   UnitType
+
+  // Conversion to the base unit.
+  //
+  // GRAM       = 1
+  // KILOGRAM   = 1000
+  // MILLILITER = 1
+  // LITER      = 1000
+  // PIECE      = 1
+  conversionFactor Decimal @db.Decimal(12, 4)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  ingredients   Ingredient[]
+  recipes       Recipe[]
+  purchaseItems PurchaseItem[]
+}
+
+// =========================
+// INGREDIENTS / INVENTORY
+// =========================
+
+model Ingredient {
+  id          Int     @id @default(autoincrement())
+  name        String  @unique
+  description String?
+
+  // Current quantity is stored
+  // using this ingredient's stock unit.
+  quantity Decimal @default(0) @db.Decimal(12, 3)
+
+  minimumStock Decimal @default(0) @db.Decimal(12, 3)
+  costPerUnit  Decimal @default(0) @db.Decimal(12, 2)
+
+  stockUnitId Int
+  stockUnit   Unit @relation(fields: [stockUnitId], references: [id])
+
+  isActive Boolean @default(true)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  recipes        Recipe[]
+  purchaseItems  PurchaseItem[]
+  stockMovements StockMovement[]
+
+  @@index([stockUnitId])
+}
+
+// =========================
+// RECIPES
+// =========================
+
+model Recipe {
+  id Int @id @default(autoincrement())
+
+  // Quantity of ingredient needed to make
+  // one unit of the menu item.
+  quantity Decimal @db.Decimal(12, 4)
+
+  menuItemId Int
+  menuItem   MenuItem @relation(fields: [menuItemId], references: [id], onDelete: Cascade)
+
+  ingredientId Int
+  ingredient   Ingredient @relation(fields: [ingredientId], references: [id])
+
+  unitId Int
+  unit   Unit @relation(fields: [unitId], references: [id])
+
+  @@unique([menuItemId, ingredientId])
+  @@index([menuItemId])
+  @@index([ingredientId])
+}
+
+// =========================
+// SUPPLIERS
+// =========================
+
+model Supplier {
+  id      Int     @id @default(autoincrement())
+  name    String  @unique
+  phone   String?
+  email   String?
+  address String?
+
+  isActive Boolean @default(true)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  purchases Purchase[]
+}
+
+// =========================
+// PURCHASES
+// =========================
+
+model Purchase {
+  id            Int      @id @default(autoincrement())
+  invoiceNumber String?
+  purchaseDate  DateTime @default(now())
+
+  subtotal Decimal @db.Decimal(12, 2)
+  discount Decimal @default(0) @db.Decimal(12, 2)
+  total    Decimal @db.Decimal(12, 2)
+
+  notes String?
+
+  supplierId Int
+  supplier   Supplier @relation(fields: [supplierId], references: [id])
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  purchaseItems PurchaseItem[]
+
+  @@index([supplierId])
+  @@index([purchaseDate])
+}
+
+// =========================
+// PURCHASE ITEMS
+// =========================
+
+model PurchaseItem {
+  id Int @id @default(autoincrement())
+
+  quantity Decimal @db.Decimal(12, 3)
+  unitCost Decimal @db.Decimal(12, 2)
+  subtotal Decimal @db.Decimal(12, 2)
+
+  // Unit used when purchasing.
+  //
+  // Example:
+  // quantity = 10
+  // unit = KG
+  //
+  // If ingredient stock unit is GRAM,
+  // backend converts 10 KG -> 10,000 GRAM.
+  unitId Int
+  unit   Unit @relation(fields: [unitId], references: [id])
+
+  // Conversion factor captured at purchase time.
+  conversionFactor Decimal @db.Decimal(12, 4)
+
+  purchaseId Int
+  purchase   Purchase @relation(fields: [purchaseId], references: [id], onDelete: Cascade)
+
+  ingredientId Int
+  ingredient   Ingredient @relation(fields: [ingredientId], references: [id])
+
+  @@index([purchaseId])
+  @@index([ingredientId])
+  @@index([unitId])
+}
+
+// =========================
+// STOCK MOVEMENTS
+// =========================
+
+model StockMovement {
+  id       Int               @id @default(autoincrement())
+  type     StockMovementType
+  quantity Decimal           @db.Decimal(12, 3)
+
+  // Quantity is recorded in the ingredient's
+  // stock/base unit.
+  unitCost Decimal? @db.Decimal(12, 2)
+
+  reference String?
+  notes     String?
+
+  ingredientId Int
+  ingredient   Ingredient @relation(fields: [ingredientId], references: [id])
+
+  userId Int
+  user   User @relation(fields: [userId], references: [id])
+
+  createdAt DateTime @default(now())
+
+  @@index([ingredientId])
+  @@index([userId])
+  @@index([type])
+  @@index([createdAt])
+}
