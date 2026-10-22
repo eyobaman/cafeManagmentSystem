@@ -1,4 +1,7 @@
 const prisma = require("../lib/prisma");
+const {
+  confirmPayment,
+} = require("../services/paymentService");
 
 // GET all payments
 const getPayments = async (req, res) => {
@@ -73,72 +76,90 @@ const getPaymentById = async (req, res) => {
 
 // CREATE payment
 
+
 const createPayment = async (req, res) => {
   try {
-    const {
-      amount,
-      method,
-      status,
-      transactionReference,
-      orderId,
-      userId,
-    } = req.body;
+    // The authenticated staff member is the payment handler.
+    // Never trust userId supplied by the client.
+    if (!req.user || !Number.isInteger(req.user.id)) {
+      return res.status(401).json({
+        message: "Authentication required",
+      });
+    }
+
+    const { amount, method, orderId, transactionReference } =
+      req.body;
 
     // 1. Validate required fields
     if (
       amount === undefined ||
+      amount === null ||
+      amount === "" ||
       !method ||
       orderId === undefined ||
-      userId === undefined
+      orderId === null ||
+      orderId === ""
     ) {
       return res.status(400).json({
-        message:
-          "amount, method, orderId and userId are required",
+        message: "amount, method and orderId are required",
       });
     }
 
     const paymentAmount = Number(amount);
     const orderIdNumber = Number(orderId);
-    const userIdNumber = Number(userId);
-    if (status && status !== "PENDING") {
-         return res.status(400).json({
-        message:
-          "New payments must start as PENDING. Confirm payment through the authorized payment workflow.",
-     });
-    }
 
-const paymentStatus = "PENDING";
-    if (!Number.isFinite(paymentAmount) || paymentAmount <= 0) {
+    if (
+      !Number.isFinite(paymentAmount) ||
+      paymentAmount <= 0 ||
+      Math.round(paymentAmount * 100) !== paymentAmount * 100
+    ) {
       return res.status(400).json({
-        message: "Payment amount must be a positive number",
+        message: "Amount must be positive and have at most two decimal places",
       });
     }
 
     if (
       !Number.isInteger(orderIdNumber) ||
-      orderIdNumber <= 0 ||
-      !Number.isInteger(userIdNumber) ||
-      userIdNumber <= 0
+      orderIdNumber <= 0
     ) {
       return res.status(400).json({
-        message: "orderId and userId must be positive integers",
+        message: "orderId must be a positive integer",
       });
     }
 
-    if (!["CASH", "CARD", "TELEBIRR", "BANK_TRANSFER"].includes(method)) {
+    const validMethods = [
+      "CASH",
+      "CARD",
+      "TELEBIRR",
+      "BANK_TRANSFER",
+    ];
+
+    if (!validMethods.includes(method)) {
       return res.status(400).json({
         message: "Invalid payment method",
       });
     }
 
-    if (!["PENDING", "PAID", "REFUNDED", "FAILED"].includes(paymentStatus)) {
+    // The client cannot choose a status when creating a payment.
+    if (req.body.status !== undefined &&
+        req.body.status !== "PENDING") {
       return res.status(400).json({
-        message: "Invalid payment status",
+        message: "New payments must start as PENDING",
       });
     }
 
-    // 2. Validate the order, user and remaining balance
-    // inside one database transaction.
+    // Reject references of the wrong type.
+    if (
+      transactionReference !== undefined &&
+      transactionReference !== null &&
+      typeof transactionReference !== "string"
+    ) {
+      return res.status(400).json({
+        message: "transactionReference must be a string",
+      });
+    }
+
+    // 2. Create a pending payment inside a transaction.
     const payment = await prisma.$transaction(
       async (tx) => {
         const order = await tx.order.findUnique({
@@ -151,77 +172,85 @@ const paymentStatus = "PENDING";
           throw error;
         }
 
+        // Only active staff may record payments.
         const user = await tx.user.findUnique({
-          where: { id: userIdNumber },
+          where: { id: req.user.id },
+          select: {
+            id: true,
+            isActive: true,
+          },
         });
 
-        if (!user) {
-          const error = new Error("User not found");
-          error.statusCode = 404;
+        if (!user || !user.isActive) {
+          const error = new Error(
+            "Active staff account not found"
+          );
+          error.statusCode = 403;
           throw error;
         }
 
-        const paidPayments = await tx.payment.aggregate({
+        // Count PAID and PENDING amounts to avoid creating
+        // multiple pending payments exceeding the order total.
+        const reservedPayments = await tx.payment.aggregate({
           where: {
             orderId: orderIdNumber,
-            status: "PAID",
+            status: {
+              in: ["PAID", "PENDING"],
+            },
           },
           _sum: {
             amount: true,
           },
         });
 
-        const alreadyPaid = Number(
-          paidPayments._sum.amount || 0
+        const reservedAmount = Number(
+          reservedPayments._sum.amount || 0
         );
 
-        const orderTotal = Number(order.total);
-        const remainingBalance = orderTotal - alreadyPaid;
+        // Compare using cents to avoid floating-point errors.
+        const orderTotalCents = Math.round(
+          Number(order.total) * 100
+        );
+        const reservedCents = Math.round(
+          reservedAmount * 100
+        );
+        const paymentCents = Math.round(
+          paymentAmount * 100
+        );
+        const remainingCents =
+          orderTotalCents - reservedCents;
 
-        if (remainingBalance <= 0) {
+        if (remainingCents <= 0) {
           const error = new Error(
-            "Order is already fully paid or overpaid"
+            "No remaining balance is available for a new payment"
           );
           error.statusCode = 400;
-          error.details = {
-            orderTotal,
-            alreadyPaid,
-            remainingBalance,
-          };
           throw error;
         }
 
-        // Only PAID payments reduce the outstanding balance.
-        if (
-          paymentStatus === "PAID" &&
-          paymentAmount > remainingBalance
-        ) {
+        if (paymentCents > remainingCents) {
           const error = new Error(
-            "Payment exceeds the remaining balance"
+            "Payment exceeds the remaining available balance"
           );
           error.statusCode = 400;
           error.details = {
-            orderTotal,
-            alreadyPaid,
-            remainingBalance,
-            attemptedPayment: paymentAmount,
+            orderTotal: orderTotalCents / 100,
+            alreadyReserved: reservedCents / 100,
+            remainingBalance: remainingCents / 100,
           };
           throw error;
         }
 
         return tx.payment.create({
           data: {
-            amount: paymentAmount,
+            amount: paymentCents / 100,
             method,
-            status: paymentStatus,
+            status: "PENDING",
             transactionReference:
-              transactionReference || null,
-            paidAt:
-              paymentStatus === "PAID"
-                ? new Date()
-                : null,
+              transactionReference?.trim() || null,
+            paidAt: null,
             orderId: orderIdNumber,
-            userId: userIdNumber,
+            userId: user.id,
           },
           include: {
             order: true,
@@ -242,7 +271,10 @@ const paymentStatus = "PENDING";
       }
     );
 
-    return res.status(201).json(payment);
+    return res.status(201).json({
+      message: "Pending payment created successfully",
+      payment,
+    });
   } catch (error) {
     console.error("CREATE PAYMENT ERROR:", error);
 
@@ -253,12 +285,21 @@ const paymentStatus = "PENDING";
       });
     }
 
+    // PostgreSQL/Prisma serialization conflict.
+    // The client can retry the request.
+    if (error.code === "P2034") {
+      return res.status(409).json({
+        message:
+          "A concurrent payment operation occurred. Please retry.",
+      });
+    }
+
     return res.status(500).json({
       message: "Failed to create payment",
-      error: error.message,
     });
   }
 };
+
 
 
 // UPDATE payment
@@ -354,10 +395,59 @@ const deletePayment = async (req, res) => {
   }
 };
 
+
+const confirmPaymentController = async (req, res) => {
+  try {
+    const paymentId = Number(req.params.id);
+
+    if (!Number.isInteger(paymentId) || paymentId <= 0) {
+      return res.status(400).json({
+        message: "Invalid payment ID",
+      });
+    }
+
+    if (!req.user || !Number.isInteger(req.user.id)) {
+      return res.status(401).json({
+        message: "Authentication required",
+      });
+    }
+
+    const payment = await confirmPayment(
+      paymentId,
+      req.user.id
+    );
+
+    return res.json({
+      message: "Payment confirmed successfully",
+      payment,
+    });
+  } catch (error) {
+    if (error.statusCode) {
+      return res.status(error.statusCode).json({
+        message: error.message,
+      });
+    }
+
+    if (error.code === "P2034") {
+      return res.status(409).json({
+        message: "Payment conflict. Please retry.",
+      });
+    }
+
+    console.error("CONFIRM PAYMENT ERROR:", error);
+
+    return res.status(500).json({
+      message: "Failed to confirm payment",
+    });
+  }
+};
+
+
 module.exports = {
   getPayments,
   getPaymentById,
   createPayment,
   updatePayment,
   deletePayment,
+  confirmPaymentController,
 };

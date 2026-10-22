@@ -7,6 +7,7 @@ const {
   createPayment,
   updatePayment,
   deletePayment,
+  confirmPaymentController,
 } = require("../controllers/paymentController");
 
 const { requireRole } = require("../middleware/authMiddleware");
@@ -37,6 +38,12 @@ router.delete(
   "/:id",
   requireRole("ADMIN", "MANAGER"),
   deletePayment
+);
+  
+router.patch(
+  "/:id/confirm",
+  requireRole("ADMIN", "MANAGER", "CASHIER"),
+  confirmPaymentController
 );
 
 module.exports = router;
