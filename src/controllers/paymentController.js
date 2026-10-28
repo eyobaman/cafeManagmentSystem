@@ -1,6 +1,6 @@
 const prisma = require("../lib/prisma");
 const {
-  confirmPayment,
+  confirmPayment, failPayment,
 } = require("../services/paymentService");
 
 // GET all payments
@@ -303,18 +303,63 @@ const createPayment = async (req, res) => {
 
 
 // UPDATE payment
+
 const updatePayment = async (req, res) => {
   try {
     const id = Number(req.params.id);
 
-   const {
-      amount,
+    if (!Number.isInteger(id) || id <= 0) {
+      return res.status(400).json({
+        message: "Invalid payment ID",
+      });
+    }
+
+    const {
       method,
-      status,
       transactionReference,
+      amount,
+      status,
+      orderId,
+      userId,
     } = req.body;
 
-  
+    // Financial amounts, statuses, and associations must not
+    // be changed through this general-purpose endpoint.
+    if (
+      amount !== undefined ||
+      status !== undefined ||
+      orderId !== undefined ||
+      userId !== undefined
+    ) {
+      return res.status(400).json({
+        message:
+          "Amount, status, orderId, and userId cannot be changed through this endpoint",
+      });
+    }
+
+    const validMethods = [
+      "CASH",
+      "CARD",
+      "TELEBIRR",
+      "BANK_TRANSFER",
+    ];
+
+    if (method !== undefined && !validMethods.includes(method)) {
+      return res.status(400).json({
+        message: "Invalid payment method",
+      });
+    }
+
+    if (
+      transactionReference !== undefined &&
+      transactionReference !== null &&
+      typeof transactionReference !== "string"
+    ) {
+      return res.status(400).json({
+        message: "transactionReference must be a string or null",
+      });
+    }
+
     const existingPayment = await prisma.payment.findUnique({
       where: { id },
     });
@@ -325,18 +370,21 @@ const updatePayment = async (req, res) => {
       });
     }
 
+    if (existingPayment.status !== "PENDING") {
+      return res.status(409).json({
+        message:
+          "Only pending payments can be edited",
+      });
+    }
+
     const payment = await prisma.payment.update({
       where: { id },
       data: {
-        method:
-            method !== undefined
-            ? method
-            : existingPayment.method,
-
-        transactionReference:
-          transactionReference !== undefined
-            ? transactionReference
-            : existingPayment.transactionReference,
+        ...(method !== undefined && { method }),
+        ...(transactionReference !== undefined && {
+          transactionReference:
+            transactionReference?.trim() || null,
+        }),
       },
       include: {
         order: true,
@@ -352,48 +400,60 @@ const updatePayment = async (req, res) => {
       },
     });
 
-    res.json(payment);
+    return res.json({
+      message: "Pending payment updated successfully",
+      payment,
+    });
   } catch (error) {
-    console.error(error);
+    console.error("UPDATE PAYMENT ERROR:", error);
 
-    res.status(500).json({
+    return res.status(500).json({
       message: "Failed to update payment",
-      error: error.message,
     });
   }
 };
 
 // DELETE payment
+
 const deletePayment = async (req, res) => {
-  try {
-    const id = Number(req.params.id);
+  const id = Number(req.params.id);
 
-    const existingPayment = await prisma.payment.findUnique({
-      where: { id },
-    });
-
-    if (!existingPayment) {
-      return res.status(404).json({
-        message: "Payment not found",
-      });
-    }
-
-    await prisma.payment.delete({
-      where: { id },
-    });
-
-    res.json({
-      message: "Payment deleted successfully",
-    });
-  } catch (error) {
-    console.error(error);
-
-    res.status(500).json({
-      message: "Failed to delete payment",
-      error: error.message,
+  if (!Number.isInteger(id) || id <= 0) {
+    return res.status(400).json({
+      message: "Invalid payment ID",
     });
   }
+
+  const payment = await prisma.payment.findUnique({
+    where: { id },
+  });
+
+  if (!payment) {
+    return res.status(404).json({
+      message: "Payment not found",
+    });
+  }
+
+  if (payment.status === "PENDING") {
+    return res.status(409).json({
+      message:
+        "Pending payments cannot be deleted. Mark the payment as FAILED instead.",
+    });
+  }
+
+  if (payment.status === "PAID") {
+    return res.status(409).json({
+      message:
+        "Confirmed payments cannot be deleted. Use a refund workflow if money must be returned.",
+    });
+  }
+
+  return res.status(409).json({
+    message:
+      "Payment records are retained for financial auditing.",
+  });
 };
+
 
 
 const confirmPaymentController = async (req, res) => {
@@ -412,15 +472,16 @@ const confirmPaymentController = async (req, res) => {
       });
     }
 
-    const payment = await confirmPayment(
-      paymentId,
-      req.user.id
-    );
+    const result = await confirmPayment(
+               paymentId,
+                req.user.id
+            );
 
-    return res.json({
-      message: "Payment confirmed successfully",
-      payment,
-    });
+return res.json({
+  message: "Payment confirmed successfully",
+  payment: result.payment,
+  paymentSummary: result.paymentSummary,
+});
   } catch (error) {
     if (error.statusCode) {
       return res.status(error.statusCode).json({
@@ -443,6 +504,52 @@ const confirmPaymentController = async (req, res) => {
 };
 
 
+const failPaymentController = async (req, res) => {
+  try {
+    const paymentId = Number(req.params.id);
+
+    if (!Number.isInteger(paymentId) || paymentId <= 0) {
+      return res.status(400).json({
+        message: "Invalid payment ID",
+      });
+    }
+
+    if (!req.user || !Number.isInteger(req.user.id)) {
+      return res.status(401).json({
+        message: "Authentication required",
+      });
+    }
+
+    const result = await failPayment(paymentId, req.user.id);
+
+    return res.json({
+      message: "Payment marked as failed",
+      payment: result.payment,
+      paymentSummary: result.paymentSummary,
+    });
+  } catch (error) {
+    if (error.statusCode) {
+      return res.status(error.statusCode).json({
+        message: error.message,
+      });
+    }
+
+    if (error.code === "P2034") {
+      return res.status(409).json({
+        message: "Payment conflict. Please retry.",
+      });
+    }
+
+    console.error("FAIL PAYMENT ERROR:", error);
+
+    return res.status(500).json({
+      message: "Failed to mark payment as failed",
+    });
+  }
+};
+
+
+
 module.exports = {
   getPayments,
   getPaymentById,
@@ -450,4 +557,5 @@ module.exports = {
   updatePayment,
   deletePayment,
   confirmPaymentController,
+  failPaymentController,
 };
