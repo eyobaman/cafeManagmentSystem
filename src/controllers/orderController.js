@@ -1,6 +1,7 @@
 const prisma = require("../lib/prisma");
 
 
+
 const addPaymentSummary = async (orders) => {
   const orderList = Array.isArray(orders) ? orders : [orders];
 
@@ -8,44 +9,66 @@ const addPaymentSummary = async (orders) => {
     return Array.isArray(orders) ? [] : null;
   }
 
-  const paymentsByOrder = await prisma.payment.groupBy({
-    by: ["orderId"],
+  // Include both PAID and REFUNDED payments.
+  // A fully refunded payment must not disappear from financial history.
+  const payments = await prisma.payment.findMany({
     where: {
       orderId: {
         in: orderList.map((order) => order.id),
       },
-      status: "PAID",
+      status: {
+        in: ["PAID", "REFUNDED"],
+      },
     },
-    _sum: {
+    select: {
+      orderId: true,
       amount: true,
+      refunds: {
+        where: {
+          status: "COMPLETED",
+        },
+        select: {
+          amount: true,
+        },
+      },
     },
   });
 
-  const paidMap = new Map(
-    paymentsByOrder.map((payment) => [
+  // Calculate net paid amount for each order in cents.
+  const paidMap = new Map();
+
+  for (const payment of payments) {
+    const paymentCents = Math.round(Number(payment.amount) * 100);
+
+    const refundedCents = payment.refunds.reduce(
+      (total, refund) =>
+        total + Math.round(Number(refund.amount) * 100),
+      0
+    );
+
+    const netPaymentCents = paymentCents - refundedCents;
+
+    const currentTotal = paidMap.get(payment.orderId) || 0;
+
+    paidMap.set(
       payment.orderId,
-      Number(payment._sum.amount || 0),
-    ])
-  );
+      currentTotal + netPaymentCents
+    );
+  }
 
   const result = orderList.map((order) => {
-    const orderTotal = Number(order.total);
-    const totalPaid = paidMap.get(order.id) || 0;
+    const orderTotalCents = Math.round(Number(order.total) * 100);
+    const totalPaidCents = paidMap.get(order.id) || 0;
 
-    // Compare currency amounts to two decimal places.
-    const totalCents = Math.round(orderTotal * 100);
-    const paidCents = Math.round(totalPaid * 100);
-    const balanceCents = totalCents - paidCents;
+    const balanceCents = orderTotalCents - totalPaidCents;
 
     let paymentStatus;
 
-    if (totalCents <= 0) {
+    if (orderTotalCents <= 0 || totalPaidCents <= 0) {
       paymentStatus = "UNPAID";
-    } else if (paidCents === 0) {
-      paymentStatus = "UNPAID";
-    } else if (paidCents < totalCents) {
+    } else if (totalPaidCents < orderTotalCents) {
       paymentStatus = "PARTIALLY_PAID";
-    } else if (paidCents === totalCents) {
+    } else if (totalPaidCents === orderTotalCents) {
       paymentStatus = "PAID";
     } else {
       paymentStatus = "OVERPAID";
@@ -54,8 +77,8 @@ const addPaymentSummary = async (orders) => {
     return {
       ...order,
       paymentSummary: {
-        orderTotal: totalCents / 100,
-        totalPaid: paidCents / 100,
+        orderTotal: orderTotalCents / 100,
+        totalPaid: totalPaidCents / 100,
         remainingBalance: balanceCents / 100,
         paymentStatus,
       },
@@ -64,6 +87,9 @@ const addPaymentSummary = async (orders) => {
 
   return Array.isArray(orders) ? result : result[0];
 };
+
+
+
 
 
 // GET /api/orders

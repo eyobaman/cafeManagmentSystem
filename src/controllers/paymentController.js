@@ -191,34 +191,70 @@ const createPayment = async (req, res) => {
 
         // Count PAID and PENDING amounts to avoid creating
         // multiple pending payments exceeding the order total.
-        const reservedPayments = await tx.payment.aggregate({
+       
+        // Calculate actual net payments received after refunds.
+        const existingPayments = await tx.payment.findMany({
           where: {
             orderId: orderIdNumber,
             status: {
-              in: ["PAID", "PENDING"],
+              in: ["PAID", "REFUNDED"],
             },
+          },
+          select: {
+            amount: true,
+            refunds: {
+              where: {
+                status: "COMPLETED",
+              },
+              select: {
+                amount: true,
+              },
+            },
+          },
+        });
+
+        const netPaidCents = existingPayments.reduce(
+          (total, payment) => {
+            const paymentCents = Math.round(
+              Number(payment.amount) * 100
+            );
+
+            const refundedCents = payment.refunds.reduce(
+              (sum, refund) =>
+                sum + Math.round(Number(refund.amount) * 100),
+              0
+            );
+
+            return total + paymentCents - refundedCents;
+          },
+          0
+        );
+
+        // Pending payments reserve money but are not yet received.
+        const pendingPayments = await tx.payment.aggregate({
+          where: {
+            orderId: orderIdNumber,
+            status: "PENDING",
           },
           _sum: {
             amount: true,
           },
         });
 
-        const reservedAmount = Number(
-          reservedPayments._sum.amount || 0
+        const pendingCents = Math.round(
+          Number(pendingPayments._sum.amount || 0) * 100
         );
 
-        // Compare using cents to avoid floating-point errors.
         const orderTotalCents = Math.round(
           Number(order.total) * 100
         );
-        const reservedCents = Math.round(
-          reservedAmount * 100
-        );
-        const paymentCents = Math.round(
-          paymentAmount * 100
-        );
-        const remainingCents =
-          orderTotalCents - reservedCents;
+
+        // Net paid + pending reservations.
+        const reservedCents = netPaidCents + pendingCents;
+
+        const paymentCents = Math.round(paymentAmount * 100);
+
+        const remainingCents = orderTotalCents - reservedCents;
 
         if (remainingCents <= 0) {
           const error = new Error(
@@ -240,6 +276,7 @@ const createPayment = async (req, res) => {
           };
           throw error;
         }
+
 
         return tx.payment.create({
           data: {

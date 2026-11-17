@@ -54,6 +54,12 @@ enum PaymentStatus {
   FAILED
 }
 
+enum RefundStatus {
+  PENDING
+  COMPLETED
+  FAILED
+}
+
 enum UnitType {
   WEIGHT
   VOLUME
@@ -83,9 +89,11 @@ model User {
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
-  orders         Order[]
-  payments       Payment[]
-  stockMovements StockMovement[]
+  orders           Order[]
+  payments         Payment[]
+  stockMovements   StockMovement[]
+  requestedRefunds Refund[]        @relation("RefundRequestedBy")
+  processedRefunds Refund[]        @relation("RefundProcessedBy")
 }
 
 // =========================
@@ -216,11 +224,48 @@ model Payment {
   userId Int
   user   User @relation(fields: [userId], references: [id])
 
+  refunds Refund[]
+
   createdAt DateTime @default(now())
 
   @@index([orderId])
   @@index([userId])
   @@index([status])
+}
+
+// =========================
+// REFUNDS
+// =========================
+
+model Refund {
+  id Int @id @default(autoincrement())
+
+  amount Decimal @db.Decimal(10, 2)
+  reason String
+
+  status RefundStatus @default(PENDING)
+
+  transactionReference String?
+  processedAt          DateTime?
+
+  // Original payment being refunded.
+  paymentId Int
+  payment   Payment @relation(fields: [paymentId], references: [id], onDelete: Restrict)
+
+  // Staff member who requested the refund.
+  requestedById Int
+  requestedBy   User @relation("RefundRequestedBy", fields: [requestedById], references: [id], onDelete: Restrict)
+
+  processedById Int?
+  processedBy   User? @relation("RefundProcessedBy", fields: [processedById], references: [id], onDelete: SetNull)
+
+  createdAt DateTime @default(now())
+
+  @@index([paymentId])
+  @@index([requestedById])
+  @@index([processedById])
+  @@index([status])
+  @@index([createdAt])
 }
 
 // =========================

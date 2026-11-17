@@ -1,5 +1,73 @@
 
+
 const prisma = require("../lib/prisma");
+
+// Calculate the net amount received for an order,
+// after subtracting all completed refunds.
+const getNetPaidCents = async (tx, orderId) => {
+  const payments = await tx.payment.findMany({
+    where: {
+      orderId,
+      status: {
+        in: ["PAID", "REFUNDED"],
+      },
+    },
+    select: {
+      amount: true,
+      refunds: {
+        where: {
+          status: "COMPLETED",
+        },
+        select: {
+          amount: true,
+        },
+      },
+    },
+  });
+
+  return payments.reduce((total, payment) => {
+    const paymentCents = Math.round(
+      Number(payment.amount) * 100
+    );
+
+    const refundedCents = payment.refunds.reduce(
+      (sum, refund) =>
+        sum + Math.round(Number(refund.amount) * 100),
+      0
+    );
+
+    return total + paymentCents - refundedCents;
+  }, 0);
+};
+
+// Build a consistent payment summary.
+const buildPaymentSummary = (order, totalPaidCents) => {
+  const orderTotalCents = Math.round(
+    Number(order.total) * 100
+  );
+
+  const remainingCents = orderTotalCents - totalPaidCents;
+
+  let paymentStatus;
+
+  if (totalPaidCents <= 0 || orderTotalCents <= 0) {
+    paymentStatus = "UNPAID";
+  } else if (totalPaidCents < orderTotalCents) {
+    paymentStatus = "PARTIALLY_PAID";
+  } else if (totalPaidCents === orderTotalCents) {
+    paymentStatus = "PAID";
+  } else {
+    paymentStatus = "OVERPAID";
+  }
+
+  return {
+    orderTotal: orderTotalCents / 100,
+    totalPaid: totalPaidCents / 100,
+    remainingBalance: Math.max(0, remainingCents) / 100,
+    paymentStatus,
+    overpaidAmount: Math.max(0, -remainingCents) / 100,
+  };
+};
 
 const confirmPayment = async (paymentId, staffUserId) => {
   return prisma.$transaction(
@@ -43,18 +111,23 @@ const confirmPayment = async (paymentId, staffUserId) => {
         throw error;
       }
 
-      const paidPayments = await tx.payment.aggregate({
-        where: {
-          orderId: payment.orderId,
-          status: "PAID",
-        },
-        _sum: { amount: true },
-      });
+      // Calculate actual money received after refunds.
+      const netPaidCents = await getNetPaidCents(
+        tx,
+        payment.orderId
+      );
 
-      const totalPaid = Number(paidPayments._sum.amount || 0);
-      const remaining = Number(order.total) - totalPaid;
+      const orderTotalCents = Math.round(
+        Number(order.total) * 100
+      );
 
-      if (Number(payment.amount) > remaining) {
+      const remainingCents = orderTotalCents - netPaidCents;
+
+      const paymentCents = Math.round(
+        Number(payment.amount) * 100
+      );
+
+      if (paymentCents > remainingCents) {
         const error = new Error(
           "Payment exceeds the remaining order balance"
         );
@@ -62,67 +135,33 @@ const confirmPayment = async (paymentId, staffUserId) => {
         throw error;
       }
 
-      
-const confirmedPayment = await tx.payment.update({
-  where: { id: paymentId },
-  data: {
-    status: "PAID",
-    paidAt: new Date(),
-  },
-});
+      const confirmedPayment = await tx.payment.update({
+        where: { id: paymentId },
+        data: {
+          status: "PAID",
+          paidAt: new Date(),
+        },
+      });
 
-// Recalculate the overall order payment summary.
-const updatedPaidPayments = await tx.payment.aggregate({
-  where: {
-    orderId: payment.orderId,
-    status: "PAID",
-  },
-  _sum: {
-    amount: true,
-  },
-});
+      // Recalculate after confirming the payment.
+      const updatedNetPaidCents = await getNetPaidCents(
+        tx,
+        payment.orderId
+      );
 
-const orderTotalCents = Math.round(
-  Number(order.total) * 100
-);
-
-const totalPaidCents = Math.round(
-  Number(updatedPaidPayments._sum.amount || 0) * 100
-);
-
-const remainingCents = orderTotalCents - totalPaidCents;
-
-let paymentStatus;
-
-if (totalPaidCents === 0) {
-  paymentStatus = "UNPAID";
-} else if (totalPaidCents < orderTotalCents) {
-  paymentStatus = "PARTIALLY_PAID";
-} else if (totalPaidCents === orderTotalCents) {
-  paymentStatus = "PAID";
-} else {
-  paymentStatus = "OVERPAID";
-}
-
-return {
-  payment: confirmedPayment,
-  paymentSummary: {
-    orderTotal: orderTotalCents / 100,
-    totalPaid: totalPaidCents / 100,
-    remainingBalance: Math.max(0, remainingCents) / 100,
-    paymentStatus,
-    overpaidAmount: Math.max(0, -remainingCents) / 100,
-  },
-};
-
+      return {
+        payment: confirmedPayment,
+        paymentSummary: buildPaymentSummary(
+          order,
+          updatedNetPaidCents
+        ),
+      };
     },
     {
       isolationLevel: "Serializable",
     }
   );
 };
-
-
 
 const failPayment = async (paymentId, staffUserId) => {
   return prisma.$transaction(
@@ -175,40 +214,17 @@ const failPayment = async (paymentId, staffUserId) => {
         },
       });
 
-      // Calculate the overall status from confirmed payments only.
-      const paidPayments = await tx.payment.aggregate({
-        where: {
-          orderId: payment.orderId,
-          status: "PAID",
-        },
-        _sum: { amount: true },
-      });
-
-      const totalCents = Math.round(Number(order.total) * 100);
-      const paidCents = Math.round(
-        Number(paidPayments._sum.amount || 0) * 100
+      const netPaidCents = await getNetPaidCents(
+        tx,
+        payment.orderId
       );
-      const remainingCents = totalCents - paidCents;
-
-      let paymentStatus = "UNPAID";
-
-      if (paidCents > totalCents) {
-        paymentStatus = "OVERPAID";
-      } else if (paidCents === totalCents) {
-        paymentStatus = "PAID";
-      } else if (paidCents > 0) {
-        paymentStatus = "PARTIALLY_PAID";
-      }
 
       return {
         payment: failedPayment,
-        paymentSummary: {
-          orderTotal: totalCents / 100,
-          totalPaid: paidCents / 100,
-          remainingBalance: Math.max(0, remainingCents) / 100,
-          paymentStatus,
-          overpaidAmount: Math.max(0, -remainingCents) / 100,
-        },
+        paymentSummary: buildPaymentSummary(
+          order,
+          netPaidCents
+        ),
       };
     },
     {
@@ -217,5 +233,7 @@ const failPayment = async (paymentId, staffUserId) => {
   );
 };
 
-
-module.exports = { confirmPayment, failPayment, };
+module.exports = {
+  confirmPayment,
+  failPayment,
+};
