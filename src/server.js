@@ -11,6 +11,7 @@ const { requireAuth } = require("./middleware/authMiddleware");
 const refundRoutes = require("./routes/refundRoutes");
 const ingredientRoutes = require("./routes/ingredientRoutes");
 const unitRoutes = require("./routes/unitRoutes");
+const stockMovementRoutes = require("./routes/stockMovementRoutes");
 
 const app = express();
 
@@ -36,6 +37,7 @@ app.use("/api/payments", requireAuth, paymentRoutes);
 app.use("/api/refunds", requireAuth, refundRoutes);
 app.use("/api/ingredients", requireAuth, ingredientRoutes);
 app.use("/api/units", requireAuth, unitRoutes);
+app.use("/api/stock-movements", requireAuth, stockMovementRoutes);
 // Start server
 app.listen(PORT, () => {
   console.log(`Server running on http://localhost:${PORT}`);
