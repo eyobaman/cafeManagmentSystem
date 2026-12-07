@@ -1,17 +1,24 @@
 const prisma = require("../lib/prisma");
 
-const recalculateOrderTotals = async (orderId) => {
-  const orderItems = await prisma.orderItem.findMany({
+const recalculateOrderTotals = async (tx, orderId) => {
+  const orderItems = await tx.orderItem.findMany({
     where: {
       orderId,
     },
+    select: {
+      subtotal: true,
+    },
   });
 
-  const subtotal = orderItems.reduce((sum, item) => {
-    return sum + Number(item.subtotal);
-  }, 0);
+  // Calculate monetary values in cents.
+  const subtotalCents = orderItems.reduce(
+    (sum, item) => {
+      return sum + Math.round(Number(item.subtotal) * 100);
+    },
+    0
+  );
 
-  const order = await prisma.order.findUnique({
+  const order = await tx.order.findUnique({
     where: {
       id: orderId,
     },
@@ -21,18 +28,22 @@ const recalculateOrderTotals = async (orderId) => {
     throw new Error("Order not found");
   }
 
-  const discount = Number(order.discount);
-  const tax = Number(order.tax);
+  const discountCents = Math.round(Number(order.discount) * 100);
+  const taxCents = Math.round(Number(order.tax) * 100);
 
-  const total = subtotal - discount + tax;
+  const totalCents = subtotalCents - discountCents + taxCents;
 
-  return prisma.order.update({
+  if (totalCents < 0) {
+    throw new Error("Order total cannot be negative");
+  }
+
+  return tx.order.update({
     where: {
       id: orderId,
     },
     data: {
-      subtotal,
-      total,
+      subtotal: subtotalCents / 100,
+      total: totalCents / 100,
     },
   });
 };
@@ -95,209 +106,303 @@ const getOrderItemById = async (req, res) => {
 
 
 // POST /api/order-items
+
+
 const createOrderItem = async (req, res) => {
   try {
-    const {
-      orderId,
-      menuItemId,
-      quantity,
-      notes,
-    } = req.body;
+    const { orderId, menuItemId, quantity, notes } = req.body;
 
-    if (!orderId) {
+    const parsedOrderId = Number(orderId);
+    const parsedMenuItemId = Number(menuItemId);
+    const parsedQuantity = Number(quantity);
+
+    if (
+      !Number.isInteger(parsedOrderId) ||
+      parsedOrderId <= 0 ||
+      !Number.isInteger(parsedMenuItemId) ||
+      parsedMenuItemId <= 0
+    ) {
       return res.status(400).json({
-        message: "Order ID is required",
+        message: "Valid orderId and menuItemId are required",
       });
     }
 
-    if (!menuItemId) {
-      return res.status(400).json({
-        message: "Menu item ID is required",
-      });
-    }
-
-    if (quantity === undefined) {
-      return res.status(400).json({
-        message: "Quantity is required",
-      });
-    }
-
-    const itemQuantity = Number(quantity);
-
-    if (!Number.isFinite(itemQuantity) || itemQuantity <= 0) {
+    if (!Number.isFinite(parsedQuantity) || parsedQuantity <= 0) {
       return res.status(400).json({
         message: "Quantity must be a positive number",
       });
     }
 
-    // Get the menu item and its current price
-    const menuItem = await prisma.menuItem.findUnique({
-      where: {
-        id: Number(menuItemId),
+    const newOrderItem = await prisma.$transaction(
+      async (tx) => {
+        const order = await tx.order.findUnique({
+          where: { id: parsedOrderId },
+        });
+
+        if (!order) {
+          throw new Error("Order not found");
+        }
+
+        if (["COMPLETED", "CANCELLED"].includes(order.status)) {
+          throw new Error("Cannot modify a completed or cancelled order");
+        }
+
+        const menuItem = await tx.menuItem.findUnique({
+          where: { id: parsedMenuItemId },
+        });
+
+        if (!menuItem) {
+          throw new Error("Menu item not found");
+        }
+
+        if (!menuItem.isAvailable) {
+          throw new Error("This menu item is currently unavailable");
+        }
+
+        const unitPriceCents = Math.round(
+          Number(menuItem.price) * 100
+        );
+
+        const subtotalCents = Math.round(
+          unitPriceCents * parsedQuantity
+        );
+
+        const createdItem = await tx.orderItem.create({
+          data: {
+            orderId: parsedOrderId,
+            menuItemId: parsedMenuItemId,
+            quantity: parsedQuantity,
+            unitPrice: unitPriceCents / 100,
+            subtotal: subtotalCents / 100,
+            notes,
+          },
+        });
+
+        await recalculateOrderTotals(tx, parsedOrderId);
+
+        return tx.orderItem.findUnique({
+          where: { id: createdItem.id },
+          include: {
+            menuItem: true,
+            order: true,
+          },
+        });
       },
+      {
+        isolationLevel: "Serializable",
+      }
+    );
+
+    return res.status(201).json({
+      message: "Order item created successfully",
+      orderItem: newOrderItem,
     });
-
-    if (!menuItem) {
-      return res.status(404).json({
-        message: "Menu item not found",
-      });
-    }
-
-    // Check that the order exists
-    const order = await prisma.order.findUnique({
-      where: {
-        id: Number(orderId),
-      },
-    });
-
-    if (!order) {
-      return res.status(404).json({
-        message: "Order not found",
-      });
-    }
-
-    const unitPrice = Number(menuItem.price);
-    const subtotal = unitPrice * itemQuantity;
-
-    // Create the order item
-    const createdItem = await prisma.orderItem.create({
-      data: {
-        orderId: Number(orderId),
-        menuItemId: Number(menuItemId),
-        quantity: itemQuantity,
-        unitPrice,
-        subtotal,
-        notes,
-      },
-    });
-
-    // Recalculate the parent order's totals
-    await recalculateOrderTotals(Number(orderId));
-
-    // Fetch the item again so the response contains updated order totals
-    const orderItem = await prisma.orderItem.findUnique({
-      where: {
-        id: createdItem.id,
-      },
-      include: {
-        menuItem: true,
-        order: true,
-      },
-    });
-
-    return res.status(201).json(orderItem);
   } catch (error) {
-    console.error("CREATE ORDER ITEM ERROR:", error);
+    console.error("Create order item error:", error);
 
-    return res.status(500).json({
-      message: "Failed to create order item",
-      error: error.message,
+    if (error.code === "P2034") {
+      return res.status(409).json({
+        message: "Concurrent update detected. Please try again.",
+      });
+    }
+
+    const statusCode =
+      error.message === "Order not found" ||
+      error.message === "Menu item not found"
+        ? 404
+        : error.message.startsWith("Cannot modify") ||
+          error.message.includes("unavailable")
+        ? 400
+        : 500;
+
+    return res.status(statusCode).json({
+      message: error.message || "Failed to create order item",
     });
   }
 };
+
 
 
 // PUT /api/order-items/:id
+
 const updateOrderItem = async (req, res) => {
   try {
     const id = Number(req.params.id);
+    const { quantity, notes } = req.body;
 
-    const {
-      quantity,
-      notes,
-    } = req.body;
-
-    const existingItem = await prisma.orderItem.findUnique({
-      where: {
-        id,
-      },
-    });
-
-    if (!existingItem) {
-      return res.status(404).json({
-        message: "Order item not found",
+    if (!Number.isInteger(id) || id <= 0) {
+      return res.status(400).json({
+        message: "Invalid order item ID",
       });
     }
 
-    const newQuantity =
-      quantity !== undefined
-        ? Number(quantity)
-        : Number(existingItem.quantity);
+    if (
+      quantity !== undefined &&
+      (!Number.isFinite(Number(quantity)) || Number(quantity) <= 0)
+    ) {
+      return res.status(400).json({
+        message: "Quantity must be a positive number",
+      });
+    }
 
-    const unitPrice = Number(existingItem.unitPrice);
-    const subtotal = unitPrice * newQuantity;
+    const updatedItem = await prisma.$transaction(
+      async (tx) => {
+        const existingItem = await tx.orderItem.findUnique({
+          where: { id },
+        });
 
-    const orderItem = await prisma.orderItem.update({
-      where: {
-        id,
+        if (!existingItem) {
+          throw new Error("Order item not found");
+        }
+
+        const order = await tx.order.findUnique({
+          where: { id: existingItem.orderId },
+        });
+
+        if (!order) {
+          throw new Error("Order not found");
+        }
+
+        if (["COMPLETED", "CANCELLED"].includes(order.status)) {
+          throw new Error("Cannot modify a completed or cancelled order");
+        }
+
+        const newQuantity =
+          quantity !== undefined
+            ? Number(quantity)
+            : Number(existingItem.quantity);
+
+        const unitPriceCents = Math.round(
+          Number(existingItem.unitPrice) * 100
+        );
+
+        const subtotalCents = Math.round(
+          unitPriceCents * newQuantity
+        );
+
+        const updated = await tx.orderItem.update({
+          where: { id },
+          data: {
+            quantity: newQuantity,
+            subtotal: subtotalCents / 100,
+            ...(notes !== undefined ? { notes } : {}),
+          },
+        });
+
+        await recalculateOrderTotals(tx, existingItem.orderId);
+
+        return tx.orderItem.findUnique({
+          where: { id: updated.id },
+          include: {
+            menuItem: true,
+            order: true,
+          },
+        });
       },
-      data: {
-        quantity: newQuantity,
-        subtotal,
-        notes,
-      },
-    
+      {
+        isolationLevel: "Serializable",
+      }
+    );
+
+    return res.status(200).json({
+      message: "Order item updated successfully",
+      orderItem: updatedItem,
     });
-  await recalculateOrderTotals(existingItem.orderId);
-
-const updatedOrderItem = await prisma.orderItem.findUnique({
-  where: {
-    id,
-  },
-  include: {
-    menuItem: true,
-    order: true,
-  },
-});
-
-return res.json(updatedOrderItem);
   } catch (error) {
-    console.error("UPDATE ORDER ITEM ERROR:", error);
+    console.error("Update order item error:", error);
 
-    res.status(500).json({
-      message: "Failed to update order item",
-      error: error.message,
+    if (error.code === "P2034") {
+      return res.status(409).json({
+        message: "Concurrent update detected. Please try again.",
+      });
+    }
+
+    const statusCode =
+      error.message === "Order item not found" ||
+      error.message === "Order not found"
+        ? 404
+        : error.message.startsWith("Cannot modify")
+        ? 400
+        : 500;
+
+    return res.status(statusCode).json({
+      message: error.message || "Failed to update order item",
     });
   }
 };
 
+
 // DELETE /api/order-items/:id
+
 const deleteOrderItem = async (req, res) => {
   try {
     const id = Number(req.params.id);
 
-    const existingItem = await prisma.orderItem.findUnique({
-      where: {
-        id,
-      },
-    });
-
-    if (!existingItem) {
-      return res.status(404).json({
-        message: "Order item not found",
+    if (!Number.isInteger(id) || id <= 0) {
+      return res.status(400).json({
+        message: "Invalid order item ID",
       });
     }
 
-    await prisma.orderItem.delete({
-      where: {
-        id,
+    await prisma.$transaction(
+      async (tx) => {
+        const existingItem = await tx.orderItem.findUnique({
+          where: { id },
+        });
+
+        if (!existingItem) {
+          throw new Error("Order item not found");
+        }
+
+        const order = await tx.order.findUnique({
+          where: { id: existingItem.orderId },
+        });
+
+        if (!order) {
+          throw new Error("Order not found");
+        }
+
+        if (["COMPLETED", "CANCELLED"].includes(order.status)) {
+          throw new Error("Cannot modify a completed or cancelled order");
+        }
+
+        await tx.orderItem.delete({
+          where: { id },
+        });
+
+        await recalculateOrderTotals(tx, existingItem.orderId);
       },
-    });
+      {
+        isolationLevel: "Serializable",
+      }
+    );
 
-    await recalculateOrderTotals(existingItem.orderId);
-
-    res.json({
+    return res.status(200).json({
       message: "Order item deleted successfully",
     });
   } catch (error) {
-    console.error("DELETE ORDER ITEM ERROR:", error);
+    console.error("Delete order item error:", error);
 
-    res.status(500).json({
-      message: "Failed to delete order item",
-      error: error.message,
+    if (error.code === "P2034") {
+      return res.status(409).json({
+        message: "Concurrent update detected. Please try again.",
+      });
+    }
+
+    const statusCode =
+      error.message === "Order item not found" ||
+      error.message === "Order not found"
+        ? 404
+        : error.message.startsWith("Cannot modify")
+        ? 400
+        : 500;
+
+    return res.status(statusCode).json({
+      message: error.message || "Failed to delete order item",
     });
   }
 };
+
 
 module.exports = {
   getOrderItems,

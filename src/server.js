@@ -9,6 +9,8 @@ const paymentRoutes = require("./routes/paymentRoutes");
 const authRoutes = require("./routes/authRoutes");
 const { requireAuth } = require("./middleware/authMiddleware");
 const refundRoutes = require("./routes/refundRoutes");
+const ingredientRoutes = require("./routes/ingredientRoutes");
+const unitRoutes = require("./routes/unitRoutes");
 
 const app = express();
 
@@ -32,7 +34,8 @@ app.use("/api/orders", requireAuth, orderRoutes);
 app.use("/api/order-items", requireAuth, orderItemRoutes);
 app.use("/api/payments", requireAuth, paymentRoutes);
 app.use("/api/refunds", requireAuth, refundRoutes);
-
+app.use("/api/ingredients", requireAuth, ingredientRoutes);
+app.use("/api/units", requireAuth, unitRoutes);
 // Start server
 app.listen(PORT, () => {
   console.log(`Server running on http://localhost:${PORT}`);

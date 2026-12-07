@@ -1,5 +1,11 @@
 const prisma = require("../lib/prisma");
 
+const TERMINAL_ORDER_STATUSES = ["COMPLETED", "CANCELLED"];
+
+const isActiveOrder = (status) => {
+  return !TERMINAL_ORDER_STATUSES.includes(status);
+};
+
 
 
 const addPaymentSummary = async (orders) => {
@@ -181,11 +187,12 @@ const getOrderById = async (req, res) => {
 };
 
 // POST /api/orders
+// POST /api/orders
 const createOrder = async (req, res) => {
   try {
     const {
       orderNumber,
-      orderType,
+      orderType = "DINE_IN",
       customerName,
       notes,
       discount,
@@ -200,62 +207,166 @@ const createOrder = async (req, res) => {
       });
     }
 
-
-    if (!userId) {
+    if (!userId || !Number.isInteger(Number(userId))) {
       return res.status(400).json({
-        message: "User ID is required",
+        message: "A valid User ID is required",
       });
     }
 
-    const order = await prisma.order.create({
-      data: {
-        orderNumber,
-        orderType: orderType || "DINE_IN",
-        customerName,
-        notes,
+    if (!["DINE_IN", "TAKEAWAY"].includes(orderType)) {
+      return res.status(400).json({
+        message: "Invalid order type",
+      });
+    }
 
-        subtotal: 0, // Initialize subtotal to 0, will be updated when order items are added
-        discount: discount ?? 0,
-        tax: tax ?? 0,
-        total: 0, // Initialize total to 0, will be updated when order items are added
+    const parsedTableId =
+      tableId !== undefined && tableId !== null
+        ? Number(tableId)
+        : null;
 
-        userId: Number(userId),
+    if (
+      orderType === "DINE_IN" &&
+      (!Number.isInteger(parsedTableId) || parsedTableId <= 0)
+    ) {
+      return res.status(400).json({
+        message: "A table is required for dine-in orders",
+      });
+    }
 
-        tableId:
-          tableId !== undefined && tableId !== null
-            ? Number(tableId)
-            : undefined,
-      },
-      include: {
-        user: {
-          select: {
-            id: true,
-            name: true,
-            email: true,
-            role: true,
-            isActive: true,
+    if (orderType === "TAKEAWAY" && parsedTableId !== null) {
+      return res.status(400).json({
+        message: "Takeaway orders cannot have a table",
+      });
+    }
+
+    const order = await prisma.$transaction(
+      async (tx) => {
+        // Check that the user exists and is active.
+        const user = await tx.user.findUnique({
+          where: { id: Number(userId) },
+        });
+
+        if (!user || !user.isActive) {
+          const error = new Error("User not found or inactive");
+          error.statusCode = 400;
+          throw error;
+        }
+
+        // Check and occupy the table for dine-in orders.
+        if (orderType === "DINE_IN") {
+          const table = await tx.cafeTable.findUnique({
+            where: { id: parsedTableId },
+          });
+
+          if (!table) {
+            const error = new Error("Table not found");
+            error.statusCode = 404;
+            throw error;
+          }
+
+          const existingOrder = await tx.order.count({
+            where: {
+              tableId: parsedTableId,
+              status: {
+                notIn: TERMINAL_ORDER_STATUSES,
+              },
+            },
+          });
+
+          if (table.status !== "AVAILABLE" || existingOrder > 0) {
+            const error = new Error(
+              "This table is not available"
+            );
+            error.statusCode = 409;
+            throw error;
+          }
+        }
+
+        const newOrder = await tx.order.create({
+          data: {
+            orderNumber,
+            orderType,
+            customerName,
+            notes,
+            subtotal: 0,
+            discount: discount ?? 0,
+            tax: tax ?? 0,
+            total: 0,
+            userId: Number(userId),
+            tableId: parsedTableId,
           },
-        },
-        table: true,
-        orderItems: true,
+          include: {
+            user: {
+              select: {
+                id: true,
+                name: true,
+                email: true,
+                role: true,
+                isActive: true,
+              },
+            },
+            table: true,
+            orderItems: true,
+          },
+        });
+
+       if (orderType === "DINE_IN") {
+  await tx.cafeTable.update({
+    where: { id: parsedTableId },
+    data: { status: "OCCUPIED" },
+  });
+}
+
+// Fetch the order again so the response contains
+// the updated table status.
+const updatedOrder = await tx.order.findUnique({
+  where: { id: newOrder.id },
+  include: {
+    user: {
+      select: {
+        id: true,
+        name: true,
+        email: true,
+        role: true,
+        isActive: true,
       },
-    });
+    },
+    table: true,
+    orderItems: true,
+  },
+});
+
+return updatedOrder;
+      },
+      {
+        isolationLevel: "Serializable",
+      }
+    );
 
     res.status(201).json(order);
   } catch (error) {
     console.error("CREATE ORDER ERROR:", error);
 
-    res.status(500).json({
-      message: "Failed to create order",
-      error: error.message,
+    res.status(error.statusCode || (error.code === "P2034" ? 409 : 500)).json({
+      message:
+        error.code === "P2034"
+          ? "Concurrent update detected. Please try again."
+          : error.message || "Failed to create order",
     });
   }
 };
 
 // PUT /api/orders/:id
+
 const updateOrder = async (req, res) => {
   try {
     const id = Number(req.params.id);
+
+    if (!Number.isInteger(id) || id <= 0) {
+      return res.status(400).json({
+        message: "Invalid order ID",
+      });
+    }
 
     const {
       orderType,
@@ -266,50 +377,185 @@ const updateOrder = async (req, res) => {
       discount,
       tax,
       total,
-      tableId,
     } = req.body;
 
-    const order = await prisma.order.update({
-      where: {
-        id,
-      },
-      data: {
-        orderType,
-        status,
-        customerName,
-        notes,
-        subtotal,
-        discount,
-        tax,
-        total,
+    const order = await prisma.$transaction(
+      async (tx) => {
+        const existingOrder = await tx.order.findUnique({
+          where: { id },
+        });
 
-        tableId:
-          tableId !== undefined && tableId !== null
-            ? Number(tableId)
-            : undefined,
-      },
-      include: {
-        user: {
-          select: {
-            id: true,
-            name: true,
-            email: true,
-            role: true,
-            isActive: true,
+        if (!existingOrder) {
+          const error = new Error("Order not found");
+          error.statusCode = 404;
+          throw error;
+        }
+
+        const nextOrderType = orderType ?? existingOrder.orderType;
+        const nextStatus = status ?? existingOrder.status;
+
+        let nextTableId = existingOrder.tableId;
+
+        if (Object.prototype.hasOwnProperty.call(req.body, "tableId")) {
+          nextTableId =
+            req.body.tableId === null
+              ? null
+              : Number(req.body.tableId);
+        }
+
+        if (!["DINE_IN", "TAKEAWAY"].includes(nextOrderType)) {
+          const error = new Error("Invalid order type");
+          error.statusCode = 400;
+          throw error;
+        }
+
+        if (nextOrderType === "TAKEAWAY") {
+          nextTableId = null;
+        }
+
+        const terminal = TERMINAL_ORDER_STATUSES.includes(nextStatus);
+
+        if (
+          nextOrderType === "DINE_IN" &&
+          !terminal &&
+          (!Number.isInteger(nextTableId) || nextTableId <= 0)
+        ) {
+          const error = new Error(
+            "An active dine-in order must have a table"
+          );
+          error.statusCode = 400;
+          throw error;
+        }
+
+        // Check the new table if this order will be active dine-in.
+        if (nextOrderType === "DINE_IN" && !terminal) {
+          const table = await tx.cafeTable.findUnique({
+            where: { id: nextTableId },
+          });
+
+          if (!table) {
+            const error = new Error("Table not found");
+            error.statusCode = 404;
+            throw error;
+          }
+
+          const otherActiveOrders = await tx.order.count({
+            where: {
+              tableId: nextTableId,
+              id: { not: id },
+              status: {
+                notIn: TERMINAL_ORDER_STATUSES,
+              },
+            },
+          });
+
+          const sameTable = existingOrder.tableId === nextTableId;
+          const wasActive = isActiveOrder(existingOrder.status);
+
+          const tableAlreadyBelongsToThisOrder =
+            sameTable &&
+            wasActive &&
+            table.status === "OCCUPIED";
+
+          if (
+            otherActiveOrders > 0 ||
+            (
+              table.status !== "AVAILABLE" &&
+              !tableAlreadyBelongsToThisOrder
+            )
+          ) {
+            const error = new Error(
+              "The selected table is not available"
+            );
+            error.statusCode = 409;
+            throw error;
+          }
+        }
+
+        const updatedOrder = await tx.order.update({
+          where: { id },
+          data: {
+            orderType: nextOrderType,
+            status: nextStatus,
+            customerName,
+            notes,
+            subtotal,
+            discount,
+            tax,
+            total,
+            tableId: nextTableId,
           },
-        },
-        table: true,
-        orderItems: true,
+          include: {
+            user: {
+              select: {
+                id: true,
+                name: true,
+                email: true,
+                role: true,
+                isActive: true,
+              },
+            },
+            table: true,
+            orderItems: true,
+          },
+        });
+
+        // Release the previous table when necessary.
+        const oldTableMustBeReleased =
+          existingOrder.tableId !== null &&
+          (
+            existingOrder.tableId !== nextTableId ||
+            terminal
+          );
+
+        if (oldTableMustBeReleased) {
+          const remainingOrders = await tx.order.count({
+            where: {
+              tableId: existingOrder.tableId,
+              id: { not: id },
+              status: {
+                notIn: TERMINAL_ORDER_STATUSES,
+              },
+            },
+          });
+
+          if (remainingOrders === 0) {
+            await tx.cafeTable.updateMany({
+              where: {
+                id: existingOrder.tableId,
+                status: "OCCUPIED",
+              },
+              data: {
+                status: "AVAILABLE",
+              },
+            });
+          }
+        }
+
+        // Occupy the new table for an active dine-in order.
+        if (nextOrderType === "DINE_IN" && !terminal) {
+          await tx.cafeTable.update({
+            where: { id: nextTableId },
+            data: { status: "OCCUPIED" },
+          });
+        }
+
+        return updatedOrder;
       },
-    });
+      {
+        isolationLevel: "Serializable",
+      }
+    );
 
     res.json(order);
   } catch (error) {
     console.error("UPDATE ORDER ERROR:", error);
 
-    res.status(500).json({
-      message: "Failed to update order",
-      error: error.message,
+    res.status(error.statusCode || (error.code === "P2034" ? 409 : 500)).json({
+      message:
+        error.code === "P2034"
+          ? "Concurrent update detected. Please try again."
+          : error.message || "Failed to update order",
     });
   }
 };
