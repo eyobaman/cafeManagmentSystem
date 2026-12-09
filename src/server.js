@@ -14,6 +14,7 @@ const unitRoutes = require("./routes/unitRoutes");
 const stockMovementRoutes = require("./routes/stockMovementRoutes");
 const supplierRoutes = require("./routes/supplierRoutes");
 const purchaseRoutes = require("./routes/purchaseRoutes");
+const recipeRoutes = require("./routes/recipeRoutes");
 
 const app = express();
 
@@ -42,6 +43,7 @@ app.use("/api/units", requireAuth, unitRoutes);
 app.use("/api/stock-movements", requireAuth, stockMovementRoutes);
 app.use("/api/suppliers", requireAuth, supplierRoutes);
 app.use("/api/purchases", requireAuth, purchaseRoutes);
+app.use("/api/recipes", requireAuth, recipeRoutes);
 // Start server
 app.listen(PORT, () => {
   console.log(`Server running on http://localhost:${PORT}`);

@@ -156,6 +156,8 @@ model Order {
   orderType   OrderType   @default(DINE_IN)
   status      OrderStatus @default(PENDING)
 
+  inventoryDeducted Boolean @default(false)
+
   customerName String?
   notes        String?
 

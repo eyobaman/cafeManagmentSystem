@@ -347,8 +347,105 @@ const getPurchaseById = async (req, res) => {
   }
 };
 
+
+// PUT /api/purchases/:id
+const updatePurchase = async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+
+    if (!Number.isInteger(id) || id <= 0) {
+      return res.status(400).json({
+        message: "Invalid purchase ID",
+      });
+    }
+
+    const existingPurchase = await prisma.purchase.findUnique({
+      where: { id },
+    });
+
+    if (!existingPurchase) {
+      return res.status(404).json({
+        message: "Purchase not found",
+      });
+    }
+
+    const { invoiceNumber, purchaseDate, notes } = req.body;
+
+    const data = {};
+
+    if (invoiceNumber !== undefined) {
+      if (
+        invoiceNumber !== null &&
+        typeof invoiceNumber !== "string"
+      ) {
+        return res.status(400).json({
+          message: "Invoice number must be a string or null",
+        });
+      }
+
+      data.invoiceNumber = invoiceNumber?.trim() || null;
+    }
+
+    if (purchaseDate !== undefined) {
+      const parsedDate = new Date(purchaseDate);
+
+      if (Number.isNaN(parsedDate.getTime())) {
+        return res.status(400).json({
+          message: "Invalid purchase date",
+        });
+      }
+
+      data.purchaseDate = parsedDate;
+    }
+
+    if (notes !== undefined) {
+      if (notes !== null && typeof notes !== "string") {
+        return res.status(400).json({
+          message: "Notes must be a string or null",
+        });
+      }
+
+      data.notes = notes?.trim() || null;
+    }
+
+    if (Object.keys(data).length === 0) {
+      return res.status(400).json({
+        message: "No valid fields provided for update",
+      });
+    }
+
+    const purchase = await prisma.purchase.update({
+      where: { id },
+      data,
+      include: {
+        supplier: true,
+        purchaseItems: {
+          include: {
+            ingredient: true,
+            unit: true,
+          },
+        },
+      },
+    });
+
+    return res.status(200).json({
+      message: "Purchase information updated successfully",
+      purchase,
+    });
+  } catch (error) {
+    console.error("Update purchase error:", error);
+
+    return res.status(500).json({
+      message: "Failed to update purchase",
+    });
+  }
+};
+
+
 module.exports = {
   createPurchase,
   getAllPurchases,
   getPurchaseById,
+  updatePurchase,
+
 };
