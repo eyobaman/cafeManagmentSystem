@@ -132,6 +132,7 @@ const createOrderItem = async (req, res) => {
         message: "Quantity must be a positive number",
       });
     }
+  
 
     const newOrderItem = await prisma.$transaction(
       async (tx) => {
@@ -142,7 +143,13 @@ const createOrderItem = async (req, res) => {
         if (!order) {
           throw new Error("Order not found");
         }
-
+          if (order.inventoryDeducted || order.status === "SERVED") {
+      const error = new Error(
+     "Cannot modify order items after inventory has been deducted"
+         );
+        error.statusCode = 400;
+         throw error;
+     }
         if (["COMPLETED", "CANCELLED"].includes(order.status)) {
           throw new Error("Cannot modify a completed or cancelled order");
         }
@@ -262,6 +269,12 @@ const updateOrderItem = async (req, res) => {
         if (!order) {
           throw new Error("Order not found");
         }
+        if (orderItem.order.inventoryDeducted || orderItem.order.status === "SERVED") { const error = new Error(
+           "Cannot modify order items after inventory has been deducted"
+           );
+           error.statusCode = 400;
+           throw error;
+         }
 
         if (["COMPLETED", "CANCELLED"].includes(order.status)) {
           throw new Error("Cannot modify a completed or cancelled order");
@@ -298,6 +311,8 @@ const updateOrderItem = async (req, res) => {
             order: true,
           },
         });
+
+  
       },
       {
         isolationLevel: "Serializable",
@@ -361,6 +376,13 @@ const deleteOrderItem = async (req, res) => {
         if (!order) {
           throw new Error("Order not found");
         }
+         if (orderItem.order.inventoryDeducted || orderItem.order.status === "SERVED") {
+              const error = new Error(
+              "Cannot modify order items after inventory has been deducted"
+             );
+              error.statusCode = 400;
+              throw error;
+           }
 
         if (["COMPLETED", "CANCELLED"].includes(order.status)) {
           throw new Error("Cannot modify a completed or cancelled order");
@@ -372,10 +394,13 @@ const deleteOrderItem = async (req, res) => {
 
         await recalculateOrderTotals(tx, existingItem.orderId);
       },
+
+      
       {
         isolationLevel: "Serializable",
       }
     );
+   
 
     return res.status(200).json({
       message: "Order item deleted successfully",

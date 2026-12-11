@@ -356,6 +356,168 @@ return updatedOrder;
   }
 };
 
+
+const deductOrderInventory = async (tx, order, userId) => {
+  // Get all order items and their recipes.
+  const orderItems = await tx.orderItem.findMany({
+    where: { orderId: order.id },
+    include: {
+      menuItem: {
+        include: {
+          recipes: {
+            include: {
+              ingredient: {
+                include: {
+                  stockUnit: true,
+                },
+              },
+              unit: true,
+            },
+          },
+        },
+      },
+    },
+  });
+
+  if (orderItems.length === 0) {
+    const error = new Error(
+      "Cannot serve an order without order items"
+    );
+    error.statusCode = 400;
+    throw error;
+  }
+
+  // Aggregate ingredient requirements.
+  // This prevents duplicate ingredients from being deducted separately.
+  const requiredIngredients = new Map();
+
+  for (const orderItem of orderItems) {
+    const recipes = orderItem.menuItem.recipes;
+
+    if (!recipes || recipes.length === 0) {
+      const error = new Error(
+        `No recipe configured for menu item: ${orderItem.menuItem.name}`
+      );
+      error.statusCode = 400;
+      throw error;
+    }
+
+    for (const recipe of recipes) {
+      const ingredient = recipe.ingredient;
+
+      if (!ingredient.isActive) {
+        const error = new Error(
+          `Ingredient ${ingredient.name} is inactive`
+        );
+        error.statusCode = 400;
+        throw error;
+      }
+
+      // Convert recipe quantity into the ingredient's stock unit.
+      const conversionFactor =
+        Number(recipe.unit.conversionFactor) /
+        Number(ingredient.stockUnit.conversionFactor);
+
+      const requiredQuantity =
+        Number(recipe.quantity) *
+        conversionFactor *
+        Number(orderItem.quantity);
+
+      if (!Number.isFinite(requiredQuantity) || requiredQuantity <= 0) {
+        const error = new Error(
+          `Invalid recipe quantity for ${ingredient.name}`
+        );
+        error.statusCode = 400;
+        throw error;
+      }
+
+      const previous =
+        requiredIngredients.get(ingredient.id) || {
+          ingredientId: ingredient.id,
+          name: ingredient.name,
+          quantity: 0,
+        };
+
+      previous.quantity += requiredQuantity;
+
+      requiredIngredients.set(ingredient.id, previous);
+    }
+  }
+
+  // Round requirements to three decimal places.
+  for (const item of requiredIngredients.values()) {
+    item.quantity = Math.round(item.quantity * 1000) / 1000;
+  }
+
+  // Check stock availability for every ingredient before deducting.
+  const ingredients = await tx.ingredient.findMany({
+    where: {
+      id: {
+        in: [...requiredIngredients.keys()],
+      },
+    },
+  });
+
+  const ingredientMap = new Map(
+    ingredients.map((ingredient) => [
+      ingredient.id,
+      ingredient,
+    ])
+  );
+
+  for (const required of requiredIngredients.values()) {
+    const ingredient = ingredientMap.get(required.ingredientId);
+
+    if (!ingredient || !ingredient.isActive) {
+      const error = new Error(
+        `Ingredient ${required.name} is unavailable`
+      );
+      error.statusCode = 400;
+      throw error;
+    }
+
+    const available = Number(ingredient.quantity);
+
+    if (available < required.quantity) {
+      const error = new Error(
+        `Insufficient stock for ${ingredient.name}. Available: ${available}, Required: ${required.quantity}`
+      );
+      error.statusCode = 400;
+      throw error;
+    }
+  }
+
+  // Deduct stock and record SALE movements.
+  for (const required of requiredIngredients.values()) {
+    const ingredient = ingredientMap.get(required.ingredientId);
+
+    const newQuantity =
+      Math.round(
+        (Number(ingredient.quantity) - required.quantity) * 1000
+      ) / 1000;
+
+    await tx.ingredient.update({
+      where: { id: ingredient.id },
+      data: {
+        quantity: newQuantity,
+      },
+    });
+
+    await tx.stockMovement.create({
+      data: {
+        type: "SALE",
+        quantity: required.quantity,
+        unitCost: ingredient.costPerUnit,
+        reference: order.orderNumber,
+        notes: `Ingredient consumption for order ${order.orderNumber}`,
+        ingredientId: ingredient.id,
+        userId,
+      },
+    });
+  }
+};
+
+
 // PUT /api/orders/:id
 
 const updateOrder = async (req, res) => {
@@ -414,6 +576,167 @@ const updateOrder = async (req, res) => {
         }
 
         const terminal = TERMINAL_ORDER_STATUSES.includes(nextStatus);
+
+const deductOrderInventory = async (tx, order, userId) => {
+  // Get all order items and their recipes.
+  const orderItems = await tx.orderItem.findMany({
+    where: { orderId: order.id },
+    include: {
+      menuItem: {
+        include: {
+          recipes: {
+            include: {
+              ingredient: {
+                include: {
+                  stockUnit: true,
+                },
+              },
+              unit: true,
+            },
+          },
+        },
+      },
+    },
+  });
+
+  if (orderItems.length === 0) {
+    const error = new Error(
+      "Cannot serve an order without order items"
+    );
+    error.statusCode = 400;
+    throw error;
+  }
+
+  // Aggregate ingredient requirements.
+  // This prevents duplicate ingredients from being deducted separately.
+  const requiredIngredients = new Map();
+
+  for (const orderItem of orderItems) {
+    const recipes = orderItem.menuItem.recipes;
+
+    if (!recipes || recipes.length === 0) {
+      const error = new Error(
+        `No recipe configured for menu item: ${orderItem.menuItem.name}`
+      );
+      error.statusCode = 400;
+      throw error;
+    }
+
+    for (const recipe of recipes) {
+      const ingredient = recipe.ingredient;
+
+      if (!ingredient.isActive) {
+        const error = new Error(
+          `Ingredient ${ingredient.name} is inactive`
+        );
+        error.statusCode = 400;
+        throw error;
+      }
+
+      // Convert recipe quantity into the ingredient's stock unit.
+      const conversionFactor =
+        Number(recipe.unit.conversionFactor) /
+        Number(ingredient.stockUnit.conversionFactor);
+
+      const requiredQuantity =
+        Number(recipe.quantity) *
+        conversionFactor *
+        Number(orderItem.quantity);
+
+      if (!Number.isFinite(requiredQuantity) || requiredQuantity <= 0) {
+        const error = new Error(
+          `Invalid recipe quantity for ${ingredient.name}`
+        );
+        error.statusCode = 400;
+        throw error;
+      }
+
+      const previous =
+        requiredIngredients.get(ingredient.id) || {
+          ingredientId: ingredient.id,
+          name: ingredient.name,
+          quantity: 0,
+        };
+
+      previous.quantity += requiredQuantity;
+
+      requiredIngredients.set(ingredient.id, previous);
+    }
+  }
+
+  // Round requirements to three decimal places.
+  for (const item of requiredIngredients.values()) {
+    item.quantity = Math.round(item.quantity * 1000) / 1000;
+  }
+
+  // Check stock availability for every ingredient before deducting.
+  const ingredients = await tx.ingredient.findMany({
+    where: {
+      id: {
+        in: [...requiredIngredients.keys()],
+      },
+    },
+  });
+
+  const ingredientMap = new Map(
+    ingredients.map((ingredient) => [
+      ingredient.id,
+      ingredient,
+    ])
+  );
+
+  for (const required of requiredIngredients.values()) {
+    const ingredient = ingredientMap.get(required.ingredientId);
+
+    if (!ingredient || !ingredient.isActive) {
+      const error = new Error(
+        `Ingredient ${required.name} is unavailable`
+      );
+      error.statusCode = 400;
+      throw error;
+    }
+
+    const available = Number(ingredient.quantity);
+
+    if (available < required.quantity) {
+      const error = new Error(
+        `Insufficient stock for ${ingredient.name}. Available: ${available}, Required: ${required.quantity}`
+      );
+      error.statusCode = 400;
+      throw error;
+    }
+  }
+
+  // Deduct stock and record SALE movements.
+  for (const required of requiredIngredients.values()) {
+    const ingredient = ingredientMap.get(required.ingredientId);
+
+    const newQuantity =
+      Math.round(
+        (Number(ingredient.quantity) - required.quantity) * 1000
+      ) / 1000;
+
+    await tx.ingredient.update({
+      where: { id: ingredient.id },
+      data: {
+        quantity: newQuantity,
+      },
+    });
+
+    await tx.stockMovement.create({
+      data: {
+        type: "SALE",
+        quantity: required.quantity,
+        unitCost: ingredient.costPerUnit,
+        reference: order.orderNumber,
+        notes: `Ingredient consumption for order ${order.orderNumber}`,
+        ingredientId: ingredient.id,
+        userId,
+      },
+    });
+  }
+};
+
 
         if (
           nextOrderType === "DINE_IN" &&
@@ -475,16 +798,20 @@ const updateOrder = async (req, res) => {
         const updatedOrder = await tx.order.update({
           where: { id },
           data: {
-            orderType: nextOrderType,
-            status: nextStatus,
-            customerName,
-            notes,
-            subtotal,
-            discount,
-            tax,
-            total,
-            tableId: nextTableId,
-          },
+                 orderType: nextOrderType,
+                 status: nextStatus,
+                 customerName,
+                 notes,
+                 subtotal,
+                 discount,
+                 tax,
+                 total,
+                 tableId: nextTableId,
+
+                  ...(shouldDeductInventory && {
+                   inventoryDeducted: true,
+           }),
+},
           include: {
             user: {
               select: {
